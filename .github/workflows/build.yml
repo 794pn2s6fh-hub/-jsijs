@@ -1,0 +1,174 @@
+name: Build Facet iOS + watchOS
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit to build
+        type: string
+        default: main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-facet-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Keep the repository's Xcode 27 runner label; both iOS and watchOS SDKs
+    # are needed for a single host IPA containing the Watch companion.
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      REF: ${{ github.event.release.tag_name || inputs.ref || github.ref }}
+      TAG: ${{ github.event.release.tag_name || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+          fetch-depth: 0
+
+      - name: Print toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Install build tools
+        run: |
+          brew install xcodegen ldid
+
+      - name: Generate the Watch target and integrate it into the iOS host
+        run: |
+          python3 FacetWatch/generate_pbxproj.py
+          xcodegen generate --spec project.yml
+          python3 scripts/integrate_watch_project.py
+          python3 scripts/verify_watch_integration.py
+          xcodebuild -list -workspace FacetCombined.xcworkspace
+
+      - name: Validate Watch Swift sources and build layout
+        run: |
+          python3 scripts/verify_watch_sources.py
+          python3 scripts/verify_build_layout.py
+          bash scripts/test-binary-plist-portability.sh
+
+      - name: Build Watch app target independently
+        run: |
+          xcodebuild -project FacetWatch/FacetWatch.xcodeproj \
+            -scheme FacetWatch \
+            -configuration Release -sdk watchos \
+            -destination 'generic/platform=watchOS' \
+            ARCHS=arm64_32 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath "$RUNNER_TEMP/WatchDerivedData" \
+            build
+
+      - name: Run isolated regression checks
+        run: |
+          bash scripts/test-status-bar.sh
+          bash scripts/test-organizer-prompt.sh
+          bash scripts/test-keypad-artwork.sh
+          bash scripts/test-lock-screen.sh
+
+      - name: Build combined iOS host with embedded Watch companion
+        id: build
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist 2>/dev/null || true)
+          if [[ -z "$VERSION" || "$VERSION" == *'$('* ]]; then
+            VERSION=$(grep -m1 'MARKETING_VERSION:' project.yml | awk '{print $2}' | tr -d '"')
+          fi
+          VERSION="${VERSION:-0.2.6}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          xcodebuild -resolvePackageDependencies \
+            -workspace FacetCombined.xcworkspace \
+            -scheme Facet \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"
+
+          # Do not override CONFIGURATION_BUILD_DIR for this multi-platform
+          # workspace. The iOS host and watchOS companion (and their SPM
+          # products) must keep Xcode's platform-specific product directories.
+          # A shared CONFIGURATION_BUILD_DIR makes ZIPFoundation's
+          # arm64-apple-watchos.swiftmodule collide with the iOS module and
+          # causes the iOS compiler error seen in the CI log.
+          DERIVED_DATA_PATH="$RUNNER_TEMP/CombinedDerivedData"
+          rm -rf "$DERIVED_DATA_PATH"
+          xcodebuild -workspace FacetCombined.xcworkspace -scheme Facet \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath "$DERIVED_DATA_PATH" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
+            build
+
+          IOS_APP="$DERIVED_DATA_PATH/Build/Products/Release-iphoneos/Facet.app"
+          if [[ ! -d "$IOS_APP" ]]; then
+            echo "Expected iOS app product not found at: $IOS_APP" >&2
+            echo "Available app products:" >&2
+            find "$DERIVED_DATA_PATH/Build/Products" -maxdepth 4 -type d -name '*.app' -print >&2 || true
+            exit 1
+          fi
+          IPA_PATH="$RUNNER_TEMP/Facet_${VERSION}_iOS-watchOS.ipa"
+          bash scripts/package_combined_ipa.sh "$IOS_APP" "$IPA_PATH"
+          echo "ipa=$IPA_PATH" >> "$GITHUB_OUTPUT"
+
+          # TrollStore .tipa remains an iPhone-only artifact. Do not mislabel it
+          # as a Watch companion package; the standard .ipa above is the one
+          # that includes PlugIns/Facet Watch App.app.
+          mkdir -p "$RUNNER_TEMP/tipa/Payload"
+          ditto "$IOS_APP" "$RUNNER_TEMP/tipa/Payload/Facet.app"
+          rm -rf "$RUNNER_TEMP/tipa/Payload/Facet.app/PlugIns/Facet Watch App.app"
+          ldid -SFacet.tipa.entitlements "$RUNNER_TEMP/tipa/Payload/Facet.app/Facet"
+          if ! ldid -e "$RUNNER_TEMP/tipa/Payload/Facet.app/Facet" | grep -q 'no-sandbox'; then
+            echo "TrollStore .tipa is missing no-sandbox entitlement" >&2
+            exit 1
+          fi
+          TIPA_PATH="$RUNNER_TEMP/Facet_${VERSION}_iOS-only.tipa"
+          (cd "$RUNNER_TEMP/tipa" && zip -qr "$TIPA_PATH" Payload)
+          echo "tipa=$TIPA_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Facet-${{ steps.build.outputs.version }}-iOS-watchOS
+          path: |
+            ${{ steps.build.outputs.ipa }}
+            ${{ steps.build.outputs.tipa }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish release assets
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA: ${{ steps.build.outputs.ipa }}
+          TIPA: ${{ steps.build.outputs.tipa }}
+        run: |
+          version="${TAG#v}"
+          notes="$RUNNER_TEMP/release-notes.md"
+          : > "$notes"
+          printf 'English | [简体中文](https://github.com/huami1314/Facet/blob/%s/CHANGELOG_ZH-CN.md)\n\n' "$TAG" > "$notes"
+          if [[ -f CHANGELOG.md ]]; then
+            awk -v ver="$version" '
+              $0 ~ "^## \\[" ver "\\]" { found = 1; next }
+              found && /^## \\[/ { exit }
+              found { if (!started && $0 == "") next; started = 1; print }
+            ' CHANGELOG.md >> "$notes"
+          fi
+          if ! grep -q '^### ' "$notes"; then
+            printf 'Facet %s — iOS + watchOS companion build\n' "$TAG" >> "$notes"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "Facet $TAG" --notes-file "$notes"
+          fi
+          assets=("$IPA" "$TIPA")
+          [[ -f CHANGELOG.md ]] && assets+=("CHANGELOG.md")
+          [[ -f CHANGELOG_ZH-CN.md ]] && assets+=("CHANGELOG_ZH-CN.md")
+          gh release upload "$TAG" "${assets[@]}" --clobber
